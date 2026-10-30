@@ -756,16 +756,18 @@ function sortFS(t){
 function srt(t, c) { var s = SS[t]; s.a = (s.c === c) ? !s.a : true; s.c = c; sortFS(t); PG[t] = 1; render(t); }
 
 // ── Export ──────────────────────────────────────────────────────────
-// Validade curta: relação enxuta — um SKU por validade, com os dias de consumo
+// Validade curta: uma linha por SKU — o lote de validade mais próxima (lotes com a mesma validade saem juntos)
 function exportValidadeCurta(){
-  var vistos = {}, rows = [];
-  FS[1].slice().sort(function(a,b){ return (a._codigo).localeCompare(b._codigo, 'pt-BR', {numeric:true}) || (a._valDate - b._valDate); })
-    .forEach(function(r){
-      var k = r._codigo + '|' + fmt(r._valDate);
-      if (vistos[k]) return; vistos[k] = 1;
-      rows.push([r._codigo, fmt(r._valDate), r._diasConsumo == null ? '' : r._diasConsumo]);
-    });
-  return [['SKU','VALIDADE','DIAS DE CONSUMO']].concat(rows);
+  var porSku = {};
+  FS[1].forEach(function(r){
+    var c = porSku[r._codigo];
+    if (!c || r._valDate < c.val) porSku[r._codigo] = c = { sku:r._codigo, val:r._valDate, lotes:[], dias:r._diasConsumo };
+    if (+r._valDate === +c.val && r._lote && c.lotes.indexOf(r._lote) < 0) c.lotes.push(r._lote);
+  });
+  var rows = Object.keys(porSku).map(function(k){ return porSku[k]; })
+    .sort(function(a,b){ return a.sku.localeCompare(b.sku, 'pt-BR', {numeric:true}); })
+    .map(function(c){ return [c.sku, c.lotes.join(' / '), fmt(c.val), c.dias == null ? '' : c.dias]; });
+  return [['SKU','LOTE','VALIDADE','DIAS DE CONSUMO']].concat(rows);
 }
 
 function exportRows(t){
