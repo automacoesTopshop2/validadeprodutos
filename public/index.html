@@ -531,7 +531,7 @@ function enderecoIgnorado(e){
   return ENDERECOS_IGNORADOS.indexOf(n) >= 0;
 }
 
-var HOJE;
+var HOJE, QTD_SKU = {};
 function reprocess() {
   atualizarDescricao();
   if (!RAW) return;
@@ -558,6 +558,10 @@ function reprocess() {
   // Endereços ignorados na análise (ex.: Trânsito)
   var nIgnorados = 0;
   data = data.filter(function(r){ if (enderecoIgnorado(r._endereco)) { nIgnorados++; return false; } return true; });
+
+  // saldo total por SKU (todos os lotes/endereços, sem trânsito) — usado no relatório de validade curta
+  QTD_SKU = {};
+  data.forEach(function(r){ QTD_SKU[r._codigo] = (QTD_SKU[r._codigo] || 0) + (r._qtyN || 0); });
 
   var comData = data.filter(function(r){ return r._valDate; });
 
@@ -756,18 +760,25 @@ function sortFS(t){
 function srt(t, c) { var s = SS[t]; s.a = (s.c === c) ? !s.a : true; s.c = c; sortFS(t); PG[t] = 1; render(t); }
 
 // ── Export ──────────────────────────────────────────────────────────
-// Validade curta: uma linha por SKU — o lote de validade mais próxima (lotes com a mesma validade saem juntos)
+// Validade curta: uma linha por SKU — o lote de validade mais próxima (lotes com a mesma validade saem juntos),
+// com a quantidade desse lote e o saldo total do SKU, para dosar o desconto
 function exportValidadeCurta(){
   var porSku = {};
   FS[1].forEach(function(r){
     var c = porSku[r._codigo];
-    if (!c || r._valDate < c.val) porSku[r._codigo] = c = { sku:r._codigo, val:r._valDate, lotes:[], dias:r._diasConsumo };
-    if (+r._valDate === +c.val && r._lote && c.lotes.indexOf(r._lote) < 0) c.lotes.push(r._lote);
+    if (!c || r._valDate < c.val) porSku[r._codigo] = c = { sku:r._codigo, val:r._valDate, lotes:[], qtd:0, dias:r._diasConsumo };
+    if (+r._valDate === +c.val) {
+      if (r._lote && c.lotes.indexOf(r._lote) < 0) c.lotes.push(r._lote);
+      c.qtd += r._qtyN || 0;
+    }
   });
   var rows = Object.keys(porSku).map(function(k){ return porSku[k]; })
     .sort(function(a,b){ return a.sku.localeCompare(b.sku, 'pt-BR', {numeric:true}); })
-    .map(function(c){ return [c.sku, c.lotes.join(' / '), fmt(c.val), c.dias == null ? '' : c.dias]; });
-  return [['SKU','LOTE','VALIDADE','DIAS DE CONSUMO']].concat(rows);
+    .map(function(c){
+      var total = Math.round(QTD_SKU[c.sku] || c.qtd);
+      return [c.sku, c.lotes.join(' / '), fmt(c.val), Math.round(c.qtd), total, total - Math.round(c.qtd), c.dias == null ? '' : c.dias];
+    });
+  return [['SKU','LOTE','VALIDADE','QTD DO LOTE','QTD TOTAL DO SKU','QTD OUTROS LOTES','DIAS DE CONSUMO']].concat(rows);
 }
 
 function exportRows(t){
