@@ -17,6 +17,8 @@ Análise de validade do estoque exportado do Stockfy, com regra de consumo para 
 4. Gere o domínio público do serviço e configure `PUBLIC_ORIGIN` com a origem HTTPS exata, por exemplo `https://validade.exemplo.com`.
 5. Configure `TRUST_PROXY_HOPS` conforme a topologia real. Use `1` somente se houver exatamente um proxy confiável antes do app. A aplicação recusa conexão ao banco sem validação TLS em produção.
 
+O PostgreSQL do Railway pode usar uma CA própria. Para validação estrita, exporte o certificado público da CA pelo serviço do banco (`railway ssh --project <projeto> --service <serviço-postgres> --environment <ambiente> -- export-ssl-ca`) e configure o conteúdo PEM em `PGSSL_CA`. Use `PGSSL_MODE=verify-full`; se o certificado não corresponder ao hostname, `verify-ca` valida a CA mas não o hostname. Não copie a chave privada do banco.
+
 O banco é criado e recebe `data/produtos_seed.json` quando a tabela está vazia.
 
 ## Login e estoque do Stockfy
@@ -57,11 +59,14 @@ npm start
 
 Para banco local sem TLS, defina `PGSSL_MODE=disable`. Essa opção não é aceita em produção.
 
+`PGSSL_MODE=require` mantém a criptografia, mas desativa a validação do certificado e da identidade do servidor; use somente como contingência temporária quando não for possível configurar a CA.
+
 ## Segurança e limitações conhecidas
 
 O login e as permissões de usuário são fornecidos pelo Stockfy; este app não tem cadastro próprio, papéis administrativos ou mecanismo de MFA. Por isso, MFA e permissões por função ainda precisam ser resolvidos com o provedor de identidade antes de serem declarados implementados. O cadastro de consumo no PostgreSQL continua compartilhado entre os usuários do app, pois o modelo atual não associa esses registros a um depositante.
 
 A interface ainda usa manipuladores JavaScript inline e carrega SheetJS de CDN; a CSP mantém `unsafe-inline` por compatibilidade. Hospedar SheetJS localmente e migrar os manipuladores para eventos registrados no código são pendências para habilitar uma CSP estrita.
+
 
 
 

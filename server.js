@@ -21,14 +21,29 @@ if (PROD && (!publicOrigin || !/^https:\/\/[A-Za-z0-9.-]+(?::[0-9]{1,5})?$/.test
 const dbUrl = process.env.DATABASE_URL;
 if (!dbUrl) throw new Error('DATABASE_URL obrigatÃ³ria');
 const pgSslMode = (process.env.PGSSL_MODE || (process.env.PGSSL === 'true' ? 'verify-full' : 'disable')).toLowerCase();
-if (!['disable', 'verify-full'].includes(pgSslMode)) throw new Error('PGSSL_MODE deve ser disable ou verify-full');
-if (PROD && pgSslMode !== 'verify-full') throw new Error('TLS com validaÃ§Ã£o de certificado Ã© obrigatÃ³rio em produÃ§Ã£o');
+if (!['disable', 'require', 'verify-ca', 'verify-full'].includes(pgSslMode)) throw new Error('PGSSL_MODE inválido');
+if (PROD && pgSslMode === 'disable') throw new Error('TLS is required in production');
 
+const pgSslCa = (process.env.PGSSL_CA || '').replace(/\\n/g, '\n').trim();
+if (pgSslMode === 'verify-ca' && !pgSslCa) throw new Error('PGSSL_CA is required with PGSSL_MODE=verify-ca');
+
+// Strip URL TLS parameters because node-postgres lets them override the ssl object.
+let dbConnectionString;
+try {
+  const parsedDbUrl = new URL(dbUrl);
+  for (const key of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey']) parsedDbUrl.searchParams.delete(key);
+  dbConnectionString = parsedDbUrl.toString();
+} catch { throw new Error('DATABASE_URL is invalid'); }
 const PORT = Number(process.env.PORT || 3000);
 if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) throw new Error('PORT inválida');
+const dbSsl = pgSslMode === 'disable' ? false : {
+  rejectUnauthorized: pgSslMode !== 'require',
+  ...(pgSslCa ? { ca: pgSslCa } : {}),
+  ...(pgSslMode === 'verify-ca' ? { checkServerIdentity: () => undefined } : {}),
+};
 const pool = new Pool({
-  connectionString: dbUrl,
-  ssl: pgSslMode === 'verify-full' ? { rejectUnauthorized: true } : false,
+  connectionString: dbConnectionString,
+  ssl: dbSsl,
   connectionTimeoutMillis: 10000,
   statement_timeout: 30000,
   query_timeout: 30000,
@@ -384,5 +399,6 @@ migrar()
     server.keepAliveTimeout = 5000;
   })
   .catch(e => { console.error(`Falha ao iniciar tipo=${e.name || 'Error'} codigo=${e.code || 'N/A'}`); process.exit(1); });
+
 
 
