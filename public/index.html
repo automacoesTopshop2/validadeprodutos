@@ -195,15 +195,31 @@ td input{width:64px;background:var(--bg);border:1px solid var(--border2);border-
 </div>
 
 <div id="login-bg">
-  <form id="login" onsubmit="event.preventDefault(); entrar();">
+  <form id="login" onsubmit="event.preventDefault(); submeterLogin();">
     <h1>ANALISADOR DE VALIDADE</h1>
     <p>Entre com seu usuário do Stockfy.</p>
     <div id="login-cred">
-      <label>Usuário <input type="text" id="lg-user" autocomplete="username" required></label>
-      <label>Senha <input type="password" id="lg-pass" autocomplete="current-password" required></label>
+      <label>Usuário <input type="text" id="lg-user" autocomplete="username"></label>
+      <label>Senha <input type="password" id="lg-pass" autocomplete="current-password"></label>
     </div>
     <div id="login-dep" style="display:none">
       <label>Depositante <select id="lg-dep"></select></label>
+    </div>
+    <div id="login-mfa" style="display:none">
+      <p>Digite o código do aplicativo autenticador. Um código de recuperação também pode ser usado.</p>
+      <label>Código <input type="text" id="lg-mfa-code" inputmode="numeric" autocomplete="one-time-code" maxlength="24" onkeydown="if(event.key==='Enter'){event.preventDefault();verificarMfaLogin()}"></label>
+      <button class="btn pri" type="button" onclick="verificarMfaLogin()">Verificar código</button>
+    </div>
+    <div id="login-mfa-setup" style="display:none">
+      <p>Cadastre esta chave em um aplicativo autenticador (Google Authenticator, Microsoft Authenticator ou similar) e confirme com o código de 6 dígitos.</p>
+      <label>Chave de configuração <code id="mfa-secret" style="user-select:all;overflow-wrap:anywhere"></code></label>
+      <label>Código do aplicativo <input type="text" id="lg-mfa-setup-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmarMfaCadastro()}"></label>
+      <button class="btn pri" type="button" onclick="confirmarMfaCadastro()">Ativar verificação em duas etapas</button>
+      <div id="mfa-recovery" style="display:none">
+        <p><strong>Guarde estes 10 códigos de recuperação.</strong> Cada código só funciona uma vez e não será mostrado novamente.</p>
+        <pre id="mfa-recovery-codes" style="user-select:all;white-space:pre-wrap"></pre>
+        <button class="btn pri" type="button" onclick="continuarAposMfa()">Já guardei, continuar</button>
+      </div>
     </div>
     <button class="btn pri" type="submit" id="lg-btn">Entrar</button>
     <div class="erro" id="lg-erro"></div>
@@ -293,48 +309,111 @@ function api(path, opts){
   opts.headers = Object.assign({ 'Content-Type':'application/json' }, opts.headers || {});
   return fetch(path, opts).then(function(r){
     return r.json().catch(function(){ return {}; }).then(function(j){
-      if (r.status === 401) { mostrarLogin(j.erro || 'Sessão expirada. Entre novamente.'); throw new Error(j.erro || 'Sessão expirada'); }
+      if (r.status === 401) { if (path.indexOf('api/mfa/') !== 0 || j.relogar) mostrarLogin(j.erro || 'Sessão expirada. Entre novamente.'); throw new Error(j.erro || 'Sessão expirada'); }
       if (!r.ok) throw new Error(j.erro || ('HTTP '+r.status));
       return j;
     });
   });
 }
 
-function mostrarLogin(msg){
-  SESS = null; ssSet(null);
-  document.getElementById('login-cred').style.display = '';
-  document.getElementById('login-dep').style.display = 'none';
-  document.getElementById('lg-btn').textContent = 'Entrar';
+var LOGIN_STEP = 'cred';
+
+function mostrarEtapaLogin(step, msg){
+  LOGIN_STEP = step;
+  ['login-cred','login-dep','login-mfa','login-mfa-setup'].forEach(function(id){ document.getElementById(id).style.display = 'none'; });
+  var target = {cred:'login-cred', depositante:'login-dep', mfa:'login-mfa', setup:'login-mfa-setup'}[step];
+  if (target) document.getElementById(target).style.display = '';
+  document.getElementById('lg-btn').style.display = (step === 'cred' || step === 'depositante') ? '' : 'none';
+  document.getElementById('lg-btn').textContent = step === 'depositante' ? 'Continuar' : 'Entrar';
   document.getElementById('lg-erro').textContent = msg || '';
   document.getElementById('login-bg').style.display = 'flex';
+}
+
+function mostrarLogin(msg){
+  SESS = null; ssSet(null); LOGIN_TMP = null;
+  document.getElementById('lg-pass').value = '';
+  document.getElementById('lg-mfa-code').value = '';
+  mostrarEtapaLogin('cred', msg);
   setTimeout(function(){ document.getElementById('lg-user').focus(); }, 0);
+}
+
+function submeterLogin(){
+  if (LOGIN_STEP === 'depositante' && LOGIN_TMP) {
+    LOGIN_TMP.depositanteId = +document.getElementById('lg-dep').value;
+    var s = LOGIN_TMP; LOGIN_TMP = null; concluirLogin(s); return;
+  }
+  if (LOGIN_STEP === 'mfa') return verificarMfaLogin();
+  if (LOGIN_STEP === 'setup') return confirmarMfaCadastro();
+  entrar();
 }
 
 function entrar(){
   var btn = document.getElementById('lg-btn'), erro = document.getElementById('lg-erro');
   erro.textContent = '';
-  // 2ª etapa: escolha do depositante
-  if (LOGIN_TMP) {
-    LOGIN_TMP.depositanteId = +document.getElementById('lg-dep').value;
-    concluirLogin(LOGIN_TMP); LOGIN_TMP = null; return;
-  }
   btn.disabled = true; btn.textContent = 'Entrando…';
   fetch('api/login', { method:'POST', headers:{'Content-Type':'application/json'},
     body: JSON.stringify({ usuario: document.getElementById('lg-user').value.trim(), senha: document.getElementById('lg-pass').value }) })
     .then(function(r){ return r.json().then(function(j){ if (!r.ok) throw new Error(j.erro || ('HTTP '+r.status)); return j; }); })
     .then(function(j){
       document.getElementById('lg-pass').value = '';
-      var s = { usuario: j.usuario, depositantes: j.depositantes, depositanteId: j.depositantes.length === 1 ? j.depositantes[0].id : null };
-      if (j.depositantes.length > 1) {
-        LOGIN_TMP = s;
-        document.getElementById('lg-dep').innerHTML = j.depositantes.map(function(d){ return '<option value="'+d.id+'">'+esc(d.nome)+'</option>'; }).join('');
-        document.getElementById('login-cred').style.display = 'none';
-        document.getElementById('login-dep').style.display = '';
-        btn.textContent = 'Continuar';
-      } else concluirLogin(s);
+      if (j.mfaRequerido) { mostrarEtapaLogin('mfa', ''); document.getElementById('lg-mfa-code').focus(); return; }
+      continuarAutenticacao({ usuario:j.usuario, depositantes:j.depositantes || [], depositanteId:(j.depositantes || []).length === 1 ? j.depositantes[0].id : null }, !!j.mfaCadastroObrigatorio);
     })
     .catch(function(e){ erro.textContent = e.message; btn.textContent = 'Entrar'; })
     .finally(function(){ btn.disabled = false; });
+}
+
+function continuarAutenticacao(s, cadastroMfa){
+  SESS = s; ssSet(s);
+  if (cadastroMfa) { iniciarMfaCadastro(); return; }
+  if (s.depositantes.length > 1) {
+    LOGIN_TMP = s;
+    document.getElementById('lg-dep').innerHTML = s.depositantes.map(function(d){ return '<option value="'+d.id+'">'+esc(d.nome)+'</option>'; }).join('');
+    mostrarEtapaLogin('depositante', '');
+    return;
+  }
+  concluirLogin(s);
+}
+
+function verificarMfaLogin(){
+  var code = document.getElementById('lg-mfa-code').value.trim(), erro = document.getElementById('lg-erro');
+  erro.textContent = '';
+  api('api/mfa/verificar-login', {method:'POST', body:JSON.stringify({codigo:code})})
+    .then(function(j){ document.getElementById('lg-mfa-code').value=''; continuarAutenticacao({usuario:j.usuario,depositantes:j.depositantes||[],depositanteId:(j.depositantes||[]).length===1?j.depositantes[0].id:null},false); })
+    .catch(function(e){ erro.textContent = e.message; });
+}
+
+function iniciarMfaCadastro(){
+  mostrarEtapaLogin('setup', '');
+  document.getElementById('mfa-recovery').style.display = 'none';
+  document.getElementById('lg-mfa-setup-code').value = '';
+  document.getElementById('lg-mfa-setup-code').disabled = false;
+  document.getElementById('mfa-secret').textContent = '';
+  api('api/mfa/iniciar', {method:'POST', body:'{}'})
+    .then(function(j){ document.getElementById('mfa-secret').textContent = j.segredo; document.getElementById('lg-mfa-setup-code').focus(); })
+    .catch(function(e){ mostrarLogin(e.message); });
+}
+
+function confirmarMfaCadastro(){
+  var code = document.getElementById('lg-mfa-setup-code').value.trim(), erro = document.getElementById('lg-erro');
+  erro.textContent = '';
+  api('api/mfa/confirmar', {method:'POST', body:JSON.stringify({codigo:code})})
+    .then(function(j){
+      document.getElementById('lg-mfa-setup-code').disabled = true;
+      document.getElementById('mfa-recovery-codes').textContent = j.codigosRecuperacao.join('\n');
+      document.getElementById('mfa-recovery').style.display = 'block';
+    })
+    .catch(function(e){ erro.textContent = e.message; });
+}
+
+function continuarAposMfa(){
+  var s = SESS;
+  if (!s) return mostrarLogin('Sessão expirada. Entre novamente.');
+  if (s.depositantes.length > 1) {
+    LOGIN_TMP = s;
+    document.getElementById('lg-dep').innerHTML = s.depositantes.map(function(d){ return '<option value="'+d.id+'">'+esc(d.nome)+'</option>'; }).join('');
+    mostrarEtapaLogin('depositante', '');
+  } else concluirLogin(s);
 }
 
 function concluirLogin(s){
@@ -346,7 +425,6 @@ function concluirLogin(s){
   }
   concluirLoginSelecionado(s);
 }
-
 function concluirLoginSelecionado(s){
   SESS = s; ssSet(s);
   document.getElementById('login-bg').style.display = 'none';
@@ -417,7 +495,12 @@ function atualizarStockfy(){
 // inicialização: valida a sessão salva na aba ou pede login
 (function init(){
   if (!SESS) { mostrarLogin(''); return; }
-  api('api/sessao').then(function(j){ SESS.depositanteId=j.depositanteId; mostrarUsuario(); return carregarCadastro(); }).then(function(){ atualizarStockfy(); }).catch(function(){ mostrarLogin('Sessão expirada. Entre novamente.'); });
+  api('api/sessao').then(function(j){
+    SESS.depositanteId=j.depositanteId;
+    if (!j.mfaAtivo) { iniciarMfaCadastro(); return; }
+    mostrarUsuario();
+    return carregarCadastro().then(function(){ atualizarStockfy(); });
+  }).catch(function(){ mostrarLogin('Sessão expirada. Entre novamente.'); });
 })();
 
 // ── Upload estoque ──────────────────────────────────────────────────
@@ -833,3 +916,4 @@ function exportXLSX(t) {
 </script>
 </body>
 </html>
+

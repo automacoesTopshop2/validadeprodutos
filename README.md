@@ -13,11 +13,21 @@ Análise de validade do estoque exportado do Stockfy, com regra de consumo para 
 
 1. Crie o serviço a partir deste repositório.
 2. Adicione PostgreSQL e configure `DATABASE_URL=${{Postgres.DATABASE_URL}}`.
-3. Configure `NODE_ENV=production` e `PGSSL_MODE=verify-full`.
+3. Configure `NODE_ENV=production`, `PGSSL_MODE=verify-full` e `MFA_ENCRYPTION_KEY` com uma chave aleatória de 32 bytes em Base64 ou 64 caracteres hexadecimais. Guarde a chave apenas nas variáveis do Railway; perder ou trocar essa chave impede a leitura dos segredos TOTP já cadastrados.
 4. Gere o domínio público do serviço e configure `PUBLIC_ORIGIN` com a origem HTTPS exata, por exemplo `https://validade.exemplo.com`.
 5. Configure `TRUST_PROXY_HOPS` conforme a topologia real. Use `1` somente se houver exatamente um proxy confiável antes do app. A aplicação recusa conexão ao banco sem validação TLS em produção.
 
 O PostgreSQL do Railway pode usar uma CA própria. Para validação estrita, exporte o certificado público da CA pelo serviço do banco (`railway ssh --project <projeto> --service <serviço-postgres> --environment <ambiente> -- export-ssl-ca`) e configure o conteúdo PEM em `PGSSL_CA`. Use `PGSSL_MODE=verify-full`; se o certificado não corresponder ao hostname, `verify-ca` valida a CA mas não o hostname. Não copie a chave privada do banco.
+
+No primeiro login de cada usuário, o site exige cadastrar um autenticador TOTP e guardar os 10 códigos de recuperação. Nos próximos logins, exige o código TOTP ou um código de recuperação. Gere a chave de criptografia no PowerShell e cadastre a saída diretamente no Railway, sem enviá-la pelo chat:
+
+```powershell
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$bytes = New-Object byte[] 32
+$rng.GetBytes($bytes)
+[Convert]::ToBase64String($bytes)
+$rng.Dispose()
+```
 
 O banco é criado e recebe `data/produtos_seed.json` quando a tabela está vazia.
 
@@ -38,6 +48,8 @@ No site, use **Atualizar lista de produtos** e envie uma planilha `Produtos_anal
 As rotas protegidas usam o cookie `HttpOnly` criado no login.
 
 - `POST /api/login` — `{usuario, senha}`; devolve cookie de sessão e `{usuario, depositantes}`.
+- `POST /api/mfa/iniciar` / `POST /api/mfa/confirmar` — matrícula TOTP obrigatória no primeiro acesso.
+- `POST /api/mfa/verificar-login` — valida TOTP ou um código de recuperação no login.
 - `POST /api/logout` — encerra a sessão atual.
 - `GET /api/sessao` — consulta a sessão atual.
 - `POST /api/sessao/depositante` — `{depositanteId}`; escolhe um depositante autorizado pelo Stockfy.
@@ -54,6 +66,7 @@ Com TLS no PostgreSQL:
 ```powershell
 $env:DATABASE_URL='postgres://...'
 $env:PGSSL_MODE='verify-full'
+$env:MFA_ENCRYPTION_KEY='<chave local estável de 32 bytes em Base64>'
 npm start
 ```
 
@@ -63,7 +76,9 @@ Para banco local sem TLS, defina `PGSSL_MODE=disable`. Essa opção não é acei
 
 ## Segurança e limitações conhecidas
 
-O login e as permissões de usuário são fornecidos pelo Stockfy; este app não tem cadastro próprio, papéis administrativos ou mecanismo de MFA. Por isso, MFA e permissões por função ainda precisam ser resolvidos com o provedor de identidade antes de serem declarados implementados. O cadastro de consumo no PostgreSQL continua compartilhado entre os usuários do app, pois o modelo atual não associa esses registros a um depositante.
+O Stockfy valida o primeiro fator (usuário e senha). O próprio site exige TOTP em aplicativo autenticador para liberar o uso e nos logins seguintes; segredos TOTP são cifrados com AES-256-GCM no PostgreSQL e os códigos de recuperação são armazenados como HMAC. Não há cadastro próprio de contas nem papéis administrativos, e o cadastro de consumo no PostgreSQL continua compartilhado entre os usuários.
+
+As sessões e os limites de tentativas permanecem locais ao processo, então a implantação deve usar uma réplica. Não existe recuperação automática do autenticador: o usuário deve guardar os códigos de recuperação e a equipe deve preservar `MFA_ENCRYPTION_KEY` em um gerenciador de segredos.
 
 A interface ainda usa manipuladores JavaScript inline e carrega SheetJS de CDN; a CSP mantém `unsafe-inline` por compatibilidade. Hospedar SheetJS localmente e migrar os manipuladores para eventos registrados no código são pendências para habilitar uma CSP estrita.
 

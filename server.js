@@ -8,6 +8,17 @@ const STOCKFY_API = (process.env.STOCKFY_API_URL || 'https://api.stockfylog.com'
 const SESSAO_HORAS = 12;
 const PROD = process.env.NODE_ENV === 'production';
 const COOKIE_SESSAO = PROD ? '__Host-validade_session' : 'validade_session';
+const COOKIE_MFA = PROD ? '__Host-validade_mfa' : 'validade_mfa';
+const mfaKeyRaw = process.env.MFA_ENCRYPTION_KEY || '';
+let mfaKey = null;
+if (mfaKeyRaw) {
+  mfaKey = /^[0-9a-f]{64}$/i.test(mfaKeyRaw) ? Buffer.from(mfaKeyRaw, 'hex') : Buffer.from(mfaKeyRaw, 'base64');
+  if (mfaKey.length !== 32) throw new Error('MFA_ENCRYPTION_KEY must be 32 bytes as hex or base64');
+} else if (PROD) {
+  throw new Error('MFA_ENCRYPTION_KEY is required in production');
+} else {
+  mfaKey = crypto.randomBytes(32);
+}
 if (PROD) {
   let upstream;
   try { upstream = new URL(STOCKFY_API); } catch { throw new Error('STOCKFY_API_URL inválida'); }
@@ -105,8 +116,8 @@ function origemPermitida(req) {
 }
 app.use((req, res, next) => {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
-  const hasSessionCookie = Boolean(req.headers.cookie && req.headers.cookie.split(';').some(v => v.trim().startsWith(COOKIE_SESSAO + '=')));
-  if ((hasSessionCookie || req.path === '/api/login') && !origemPermitida(req)) {
+  const hasAuthCookie = Boolean(req.headers.cookie && req.headers.cookie.split(';').some(v => v.trim().startsWith(COOKIE_SESSAO + '=') || v.trim().startsWith(COOKIE_MFA + '=')));
+  if ((hasAuthCookie || req.path === '/api/login') && !origemPermitida(req)) {
     return res.status(403).json({ erro: 'Origem da requisiÃ§Ã£o nÃ£o permitida.' });
   }
   next();
@@ -117,23 +128,138 @@ app.use((req, res, next) => req.method === 'GET' || req.method === 'HEAD' ? next
 // â”€â”€ SessÃµes: o login do site Ã© o login do Stockfy â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 // A senha nunca Ã© guardada nem registrada em log; sÃ³ o token devolvido pelo Stockfy, em memÃ³ria.
 const sessoes = new Map(); // sid -> { token, usuario, depositantes, depositanteId, expira }
+const desafiosMfa = new Map();
+
+function cookieValor(req, nome) {
+  const part = (req.headers.cookie || '').split(';').map(v => v.trim()).find(v => v.startsWith(nome + '='));
+  return part ? decodeURIComponent(part.slice(nome.length + 1)) : null;
+}
+
+function base32Encode(buf) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0, value = 0, out = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte; bits += 8;
+    while (bits >= 5) { out += chars[(value >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits) out += chars[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function base32Decode(s) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0, value = 0; const out = [];
+  for (const c of String(s).toUpperCase().replace(/=+$/g, '')) {
+    const n = chars.indexOf(c);
+    if (n < 0) throw new Error('Invalid TOTP secret');
+    value = (value << 5) | n; bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 255); bits -= 8; }
+  }
+  return Buffer.from(out);
+}
+
+function totp(secret, counter) {
+  const msg = Buffer.alloc(8); msg.writeBigUInt64BE(BigInt(counter));
+  const digest = crypto.createHmac('sha1', secret).update(msg).digest();
+  const offset = digest[digest.length - 1] & 15;
+  const n = (digest.readUInt32BE(offset) & 0x7fffffff) % 1000000;
+  return String(n).padStart(6, '0');
+}
+
+function totpCounter(secret, code, now = Date.now()) {
+  if (!/^\d{6}$/.test(String(code))) return null;
+  const current = Math.floor(now / 30000); let match = null;
+  for (let step = current - 1; step <= current + 1; step++) {
+    const a = Buffer.from(totp(secret, step)), b = Buffer.from(String(code));
+    if (crypto.timingSafeEqual(a, b)) match = step;
+  }
+  return match;
+}
+
+function cifrarSegredo(usuario, secret) {
+  const iv = crypto.randomBytes(12), cipher = crypto.createCipheriv('aes-256-gcm', mfaKey, iv);
+  cipher.setAAD(Buffer.from(usuario));
+  const ciphertext = Buffer.concat([cipher.update(secret), cipher.final()]);
+  return { iv, ciphertext, tag: cipher.getAuthTag() };
+}
+
+function decifrarSegredo(usuario, row) {
+  const decipher = crypto.createDecipheriv('aes-256-gcm', mfaKey, row.secret_iv);
+  decipher.setAAD(Buffer.from(usuario));
+  decipher.setAuthTag(row.secret_tag);
+  return Buffer.concat([decipher.update(row.secret_ciphertext), decipher.final()]);
+}
+
+function recoveryHash(usuario, code) {
+  const normalized = String(code).replace(/-/g, '').toUpperCase();
+  if (!/^[0-9A-F]{20}$/.test(normalized)) return null;
+  return crypto.createHmac('sha256', mfaKey).update('mfa-recovery:' + usuario + ':' + normalized).digest('hex');
+}
+
+function newRecoveryCodes() {
+  return Array.from({ length: 10 }, () => crypto.randomBytes(10).toString('hex').toUpperCase().match(/.{1,5}/g).join('-'));
+}
+
+async function mfaHabilitado(usuario) {
+  const r = await pool.query('SELECT 1 FROM mfa_totp WHERE usuario=$1', [usuario]);
+  return r.rowCount > 0;
+}
+
+async function consumirTotp(usuario, code) {
+  const { rows } = await pool.query('SELECT secret_iv, secret_ciphertext, secret_tag FROM mfa_totp WHERE usuario=$1', [usuario]);
+  if (!rows.length) return false;
+  const secret = decifrarSegredo(usuario, rows[0]);
+  const counter = totpCounter(secret, code);
+  if (counter == null) return false;
+  const r = await pool.query('UPDATE mfa_totp SET last_counter=$2 WHERE usuario=$1 AND last_counter < $2', [usuario, counter]);
+  return r.rowCount === 1;
+}
+
+async function consumirRecovery(usuario, code) {
+  const hash = recoveryHash(usuario, code);
+  if (!hash) return false;
+  const r = await pool.query('DELETE FROM mfa_recovery_codes WHERE usuario=$1 AND code_hash=$2', [usuario, hash]);
+  return r.rowCount === 1;
+}
+
+function criarSessao(usuario, token, depositantes, mfaVerified) {
+  for (const [id, s] of sessoes) if (s.expira < Date.now()) sessoes.delete(id);
+  if (sessoes.size >= 10000) return null;
+  const sid = crypto.randomBytes(32).toString('hex');
+  sessoes.set(sid, { token, usuario, depositantes, depositanteId: depositantes.length === 1 ? depositantes[0].id : null, mfaVerified, expira: Date.now() + SESSAO_HORAS * 3600 * 1000 });
+  return sid;
+}
+
+function definirCookieSessao(res, sid) {
+  res.cookie(COOKIE_SESSAO, sid, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/', maxAge: SESSAO_HORAS * 3600 * 1000 });
+}
+
+function exigirMfa(req, res, next) {
+  if (!req.sessao.mfaVerified) return res.status(403).json({ erro: 'Configure a verificação em duas etapas para continuar.', mfaCadastroObrigatorio: true });
+  next();
+}
 
 function lerSessao(req) {
-  const cookie = req.headers.cookie || '';
-  const part = cookie.split(';').map(v => v.trim()).find(v => v.startsWith(COOKIE_SESSAO + '='));
-  const sid = part && decodeURIComponent(part.slice(COOKIE_SESSAO.length + 1));
+  const sid = cookieValor(req, COOKIE_SESSAO);
   const s = sid && sessoes.get(sid);
   if (!s) return null;
   if (s.expira < Date.now()) { sessoes.delete(sid); return null; }
   return s;
 }
-function exigirSessao(req, res, next) {
+function exigirSessaoBase(req, res, next) {
   const s = lerSessao(req);
   if (!s) return res.status(401).json({ erro: 'SessÃ£o expirada. Entre novamente.', relogar: true });
   req.sessao = s;
   next();
 }
-setInterval(() => { const t = Date.now(); for (const [k, v] of sessoes) if (v.expira < t) sessoes.delete(k); }, 30 * 60 * 1000).unref();
+function exigirSessao(req, res, next) {
+  exigirSessaoBase(req, res, () => exigirMfa(req, res, next));
+}
+setInterval(() => {
+  const t = Date.now();
+  for (const [k, v] of sessoes) if (v.expira < t) sessoes.delete(k);
+  for (const [k, v] of desafiosMfa) if (v.expira < t) desafiosMfa.delete(k);
+}, 30 * 60 * 1000).unref();
 
 async function stockfy(sessao, caminho, params, signal) {
   const url = new URL(STOCKFY_API + caminho);
@@ -163,6 +289,20 @@ async function migrar() {
       atualizado_por TEXT
     )`);
   await pool.query(`ALTER TABLE produtos_consumo ADD COLUMN IF NOT EXISTS dias_consumo INTEGER`); // duraÃ§Ã£o informada direto (sobrepÃµe unidades Ã· dose)
+  await pool.query(`CREATE TABLE IF NOT EXISTS mfa_totp (
+    usuario TEXT PRIMARY KEY,
+    secret_iv BYTEA NOT NULL,
+    secret_ciphertext BYTEA NOT NULL,
+    secret_tag BYTEA NOT NULL,
+    last_counter BIGINT NOT NULL DEFAULT -1,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS mfa_recovery_codes (
+    usuario TEXT NOT NULL REFERENCES mfa_totp(usuario) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    criado_em TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (usuario, code_hash)
+  )`);
   const { rows } = await pool.query('SELECT count(*)::int n FROM produtos_consumo');
   if (rows[0].n === 0) {
     const seed = require('./data/produtos_seed.json');
@@ -215,53 +355,115 @@ async function importar(itens) {
 // Login: repassa usuÃ¡rio/senha ao Stockfy e abre uma sessÃ£o no site
 app.post('/api/login', rateLimit({ limit: 10, windowMs: 15 * 60 * 1000 }), async (req, res) => {
   res.clearCookie(COOKIE_SESSAO, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/' });
+  res.clearCookie(COOKIE_MFA, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/' });
   const { usuario, senha } = req.body || {};
-  if (!usuario || !senha) return res.status(400).json({ erro: 'Informe usuÃ¡rio e senha' });
+  if (typeof usuario !== 'string' || typeof senha !== 'string' || !usuario || !senha || usuario.length > 200 || senha.length > 256) return res.status(400).json({ erro: 'Informe usuário e senha válidos.' });
   let r;
   try {
     r = await fetch(STOCKFY_API + '/api/Auth/login', {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ username: String(usuario), password: String(senha) }),
+      body: JSON.stringify({ username: usuario, password: senha }),
       signal: AbortSignal.timeout(15000), redirect: 'error',
     });
-  } catch (e) { return res.status(502).json({ erro: 'NÃ£o foi possÃ­vel conectar ao Stockfy' }); }
-  if (r.status === 401 || r.status === 400) return res.status(401).json({ erro: 'UsuÃ¡rio ou senha invÃ¡lidos' });
-  if (!r.ok) return res.status(502).json({ erro: 'Stockfy respondeu HTTP ' + r.status });
+  } catch { return res.status(502).json({ erro: 'Não foi possível conectar ao Stockfy.' }); }
+  if (r.status === 401 || r.status === 400) return res.status(401).json({ erro: 'Usuário ou senha inválidos.' });
+  if (!r.ok) return res.status(502).json({ erro: 'O serviço de autenticação está indisponível.' });
   const j = await r.json();
-  if (!j.token) return res.status(502).json({ erro: 'Stockfy nÃ£o devolveu token' });
-  const depositantes = (j.empresaDepositantes || []).map(d => ({ id: d.empresaDepositanteId, nome: [...new Set([d.empresa, d.depositante].filter(Boolean))].join(' Â· ') }));
-  for (const [chave, sessao] of sessoes) if (sessao.expira < Date.now()) sessoes.delete(chave);
-  if (sessoes.size >= 10000) return res.status(503).json({ erro: 'Session limit reached. Try again later.' });
-  const sid = crypto.randomBytes(24).toString('hex');
-  sessoes.set(sid, {
-    token: j.token, usuario: String(usuario).slice(0, 60), depositantes,
-    depositanteId: depositantes.length === 1 ? depositantes[0].id : null,
-    expira: Date.now() + SESSAO_HORAS * 3600 * 1000,
-  });
-  res.cookie(COOKIE_SESSAO, sid, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/', maxAge: SESSAO_HORAS * 3600 * 1000 });
-  console.log(`Login aceito request_id=${req.requestId}`);
-  res.json({ usuario: String(usuario).slice(0, 60), depositantes });
+  if (!j.token) return res.status(502).json({ erro: 'Resposta de autenticação inválida.' });
+  const nomeUsuario = usuario;
+  const depositantes = (j.empresaDepositantes || []).map(d => ({ id: d.empresaDepositanteId, nome: [...new Set([d.empresa, d.depositante].filter(Boolean))].join(' · ') }));
+
+  if (await mfaHabilitado(nomeUsuario)) {
+    if (desafiosMfa.size >= 10000) return res.status(503).json({ erro: 'Serviço temporariamente ocupado. Tente novamente.' });
+    const desafio = crypto.randomBytes(32).toString('hex');
+    desafiosMfa.set(desafio, { usuario: nomeUsuario, token: j.token, depositantes, tentativas: 0, expira: Date.now() + 5 * 60 * 1000 });
+    res.cookie(COOKIE_MFA, desafio, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/', maxAge: 5 * 60 * 1000 });
+    return res.json({ mfaRequerido: true, usuario: nomeUsuario });
+  }
+
+  const sid = criarSessao(nomeUsuario, j.token, depositantes, false);
+  if (!sid) return res.status(503).json({ erro: 'Limite de sessões ativas atingido. Tente novamente.' });
+  definirCookieSessao(res, sid);
+  console.log(`Primeiro fator validado request_id=${req.requestId}`);
+  res.json({ mfaCadastroObrigatorio: true, usuario: nomeUsuario, depositantes });
+});
+
+app.post('/api/mfa/verificar-login', rateLimit({ limit: 30, windowMs: 60 * 1000 }), async (req, res) => {
+  const desafioId = cookieValor(req, COOKIE_MFA), desafio = desafioId && desafiosMfa.get(desafioId);
+  if (!desafio || desafio.expira < Date.now()) {
+    if (desafioId) desafiosMfa.delete(desafioId);
+    res.clearCookie(COOKIE_MFA, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/' });
+    return res.status(401).json({ erro: 'Desafio expirado. Entre novamente.', relogar: true });
+  }
+  const code = String(req.body && req.body.codigo || '');
+  let valido = await consumirTotp(desafio.usuario, code);
+  if (!valido) valido = await consumirRecovery(desafio.usuario, code);
+  if (!valido) {
+    desafio.tentativas++;
+    if (desafio.tentativas >= 5) {
+      desafiosMfa.delete(desafioId);
+      res.clearCookie(COOKIE_MFA, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/' });
+    }
+    return res.status(401).json({ erro: desafio.tentativas >= 5 ? 'Muitas tentativas. Entre novamente.' : 'Código inválido.', relogar: desafio.tentativas >= 5 });
+  }
+  desafiosMfa.delete(desafioId);
+  res.clearCookie(COOKIE_MFA, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/' });
+  const sid = criarSessao(desafio.usuario, desafio.token, desafio.depositantes, true);
+  if (!sid) return res.status(503).json({ erro: 'Limite de sessões ativas atingido. Tente novamente.' });
+  definirCookieSessao(res, sid);
+  res.json({ usuario: desafio.usuario, depositantes: desafio.depositantes });
+});
+
+app.post('/api/mfa/iniciar', exigirSessaoBase, rateLimit({ limit: 10, windowMs: 10 * 60 * 1000, key: req => req.sessao.usuario }), async (req, res) => {
+  if (req.sessao.mfaVerified || await mfaHabilitado(req.sessao.usuario)) return res.status(409).json({ erro: 'A verificação em duas etapas já está ativa.' });
+  const secret = crypto.randomBytes(20), secretBase32 = base32Encode(secret);
+  req.sessao.mfaPendente = { secret, expira: Date.now() + 10 * 60 * 1000 };
+  const label = encodeURIComponent('Validade Produtos:' + req.sessao.usuario);
+  const uri = `otpauth://totp/${label}?secret=${secretBase32}&issuer=Validade%20Produtos&algorithm=SHA1&digits=6&period=30`;
+  res.set('Cache-Control', 'no-store');
+  res.json({ segredo: secretBase32, uri });
+});
+
+app.post('/api/mfa/confirmar', exigirSessaoBase, rateLimit({ limit: 10, windowMs: 10 * 60 * 1000, key: req => req.sessao.usuario }), async (req, res) => {
+  const pendente = req.sessao.mfaPendente;
+  if (req.sessao.mfaVerified || !pendente || pendente.expira < Date.now()) return res.status(400).json({ erro: 'Cadastro do autenticador expirou. Inicie novamente.' });
+  const code = String(req.body && req.body.codigo || ''), counter = totpCounter(pendente.secret, code);
+  if (counter == null) return res.status(401).json({ erro: 'Código inválido.' });
+  const codes = newRecoveryCodes(), encrypted = cifrarSegredo(req.sessao.usuario, pendente.secret), client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('INSERT INTO mfa_totp (usuario, secret_iv, secret_ciphertext, secret_tag, last_counter) VALUES ($1,$2,$3,$4,$5)',
+      [req.sessao.usuario, encrypted.iv, encrypted.ciphertext, encrypted.tag, counter]);
+    for (const recovery of codes) await client.query('INSERT INTO mfa_recovery_codes (usuario, code_hash) VALUES ($1,$2)', [req.sessao.usuario, recoveryHash(req.sessao.usuario, recovery)]);
+    await client.query('COMMIT');
+  } catch (e) { await client.query('ROLLBACK'); throw e; }
+  finally { client.release(); }
+  req.sessao.mfaVerified = true;
+  req.sessao.mfaPendente = null;
+  res.set('Cache-Control', 'no-store');
+  res.json({ ativado: true, codigosRecuperacao: codes });
 });
 
 app.post('/api/logout', (req, res) => {
-  const s = lerSessao(req);
+  const s = lerSessao(req), challengeId = cookieValor(req, COOKIE_MFA);
   if (s) for (const [sid, value] of sessoes) if (value === s) sessoes.delete(sid);
+  if (challengeId) desafiosMfa.delete(challengeId);
   res.clearCookie(COOKIE_SESSAO, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/' });
+  res.clearCookie(COOKIE_MFA, { httpOnly: true, secure: PROD, sameSite: 'strict', path: '/' });
   res.json({ ok: true });
 });
 
-app.get('/api/sessao', exigirSessao, (req, res) => {
-  res.json({ usuario: req.sessao.usuario, depositantes: req.sessao.depositantes, depositanteId: req.sessao.depositanteId });
+app.get('/api/sessao', exigirSessaoBase, async (req, res) => {
+  res.json({ usuario: req.sessao.usuario, depositantes: req.sessao.depositantes, depositanteId: req.sessao.depositanteId, mfaAtivo: req.sessao.mfaVerified });
 });
 
 app.post('/api/sessao/depositante', exigirSessao, (req, res) => {
   const id = String(req.body && req.body.depositanteId || '');
   const escolhido = req.sessao.depositantes.find(d => String(d.id) === id);
-  if (!escolhido) return res.status(403).json({ erro: 'Depositante nÃ£o autorizado.' });
+  if (!escolhido) return res.status(403).json({ erro: 'Depositante não autorizado.' });
   req.sessao.depositanteId = escolhido.id;
   res.json({ depositanteId: escolhido.id });
 });
-
 function depositanteDaSessao(req, candidato) {
   const id = candidato == null || candidato === '' ? req.sessao.depositanteId : String(candidato);
   const autorizado = req.sessao.depositantes.find(d => String(d.id) === String(id));
@@ -399,6 +601,7 @@ migrar()
     server.keepAliveTimeout = 5000;
   })
   .catch(e => { console.error(`Falha ao iniciar tipo=${e.name || 'Error'} codigo=${e.code || 'N/A'}`); process.exit(1); });
+
 
 
 
