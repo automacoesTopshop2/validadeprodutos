@@ -6,6 +6,7 @@
 <title>Analisador de Validade — Estoque</title>
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" crossorigin="anonymous"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js" integrity="sha512-CNgIRecGo7nphbeZ04Sc13ka07paqdeTu0WR1IM4kNcpmBAUSHSQX0FslNhTDadL4O5SAGapGt4FodqL8My0mA==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <style>
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
@@ -211,7 +212,8 @@ td input{width:64px;background:var(--bg);border:1px solid var(--border2);border-
       <button class="btn pri" type="button" onclick="verificarMfaLogin()">Verificar código</button>
     </div>
     <div id="login-mfa-setup" style="display:none">
-      <p>Cadastre esta chave em um aplicativo autenticador (Google Authenticator, Microsoft Authenticator ou similar) e confirme com o código de 6 dígitos.</p>
+      <p>Escaneie o QR code com seu aplicativo autenticador (Google Authenticator, Microsoft Authenticator ou similar) e confirme com o código de 6 dígitos.</p>
+      <div id="mfa-qr" role="img" aria-label="QR code para cadastrar a verificação em duas etapas" style="width:200px;height:200px;margin:12px auto;padding:8px;background:#fff"></div>
       <label>Chave de configuração <code id="mfa-secret" style="user-select:all;overflow-wrap:anywhere"></code></label>
       <label>Código do aplicativo <input type="text" id="lg-mfa-setup-code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" onkeydown="if(event.key==='Enter'){event.preventDefault();confirmarMfaCadastro()}"></label>
       <button class="btn pri" type="button" onclick="confirmarMfaCadastro()">Ativar verificação em duas etapas</button>
@@ -389,8 +391,14 @@ function iniciarMfaCadastro(){
   document.getElementById('lg-mfa-setup-code').value = '';
   document.getElementById('lg-mfa-setup-code').disabled = false;
   document.getElementById('mfa-secret').textContent = '';
+  document.getElementById('mfa-qr').textContent = '';
   api('api/mfa/iniciar', {method:'POST', body:'{}'})
-    .then(function(j){ document.getElementById('mfa-secret').textContent = j.segredo; document.getElementById('lg-mfa-setup-code').focus(); })
+    .then(function(j){
+      document.getElementById('mfa-secret').textContent = j.segredo;
+      if (!window.QRCode) throw new Error('Não foi possível carregar o gerador do QR code. Use a chave manual abaixo.');
+      new QRCode(document.getElementById('mfa-qr'), {text:j.uri, width:200, height:200, colorDark:'#000000', colorLight:'#ffffff', correctLevel:QRCode.CorrectLevel.M});
+      document.getElementById('lg-mfa-setup-code').focus();
+    })
     .catch(function(e){ mostrarLogin(e.message); });
 }
 
