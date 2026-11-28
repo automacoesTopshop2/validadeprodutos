@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
 <meta charset="UTF-8">
@@ -7,7 +7,6 @@
 <link rel="icon" type="image/svg+xml" href="favicon.svg">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" crossorigin="anonymous"></script>
 <style>
-@import url('https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500;600&display=swap');
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 :root{
   --bg:#0f0f0f;--bg2:#161616;--bg3:#1c1c1c;
@@ -284,14 +283,14 @@ function toast(msg){
 }
 
 // ── Sessão (login do Stockfy) ───────────────────────────────────────
-function ssGet(){ try { return JSON.parse(sessionStorage.getItem('sess') || 'null'); } catch(e){ return null; } }
-function ssSet(v){ try { if (v) sessionStorage.setItem('sess', JSON.stringify(v)); else sessionStorage.removeItem('sess'); } catch(e){} }
+function ssGet(){ try { var v=JSON.parse(sessionStorage.getItem('sess') || 'null'); return v ? {usuario:v.usuario,depositantes:v.depositantes||[],depositanteId:v.depositanteId||null} : null; } catch(e){ return null; } }
+function ssSet(v){ try { if (v) sessionStorage.setItem('sess', JSON.stringify({usuario:v.usuario,depositantes:v.depositantes||[],depositanteId:v.depositanteId||null})); else sessionStorage.removeItem('sess'); } catch(e){} }
 var SESS = ssGet();
 var LOGIN_TMP = null;
 
 function api(path, opts){
   opts = opts || {};
-  opts.headers = Object.assign({ 'Content-Type':'application/json' }, opts.headers || {}, SESS ? { 'X-Session': SESS.sessao } : {});
+  opts.headers = Object.assign({ 'Content-Type':'application/json' }, opts.headers || {});
   return fetch(path, opts).then(function(r){
     return r.json().catch(function(){ return {}; }).then(function(j){
       if (r.status === 401) { mostrarLogin(j.erro || 'Sessão expirada. Entre novamente.'); throw new Error(j.erro || 'Sessão expirada'); }
@@ -325,7 +324,7 @@ function entrar(){
     .then(function(r){ return r.json().then(function(j){ if (!r.ok) throw new Error(j.erro || ('HTTP '+r.status)); return j; }); })
     .then(function(j){
       document.getElementById('lg-pass').value = '';
-      var s = { sessao: j.sessao, usuario: j.usuario, depositantes: j.depositantes, depositanteId: j.depositantes.length === 1 ? j.depositantes[0].id : null };
+      var s = { usuario: j.usuario, depositantes: j.depositantes, depositanteId: j.depositantes.length === 1 ? j.depositantes[0].id : null };
       if (j.depositantes.length > 1) {
         LOGIN_TMP = s;
         document.getElementById('lg-dep').innerHTML = j.depositantes.map(function(d){ return '<option value="'+d.id+'">'+esc(d.nome)+'</option>'; }).join('');
@@ -339,6 +338,16 @@ function entrar(){
 }
 
 function concluirLogin(s){
+  if (s.depositantes.length > 1) {
+    api('api/sessao/depositante', {method:'POST', body:JSON.stringify({depositanteId:s.depositanteId})})
+      .then(function(){ concluirLoginSelecionado(s); })
+      .catch(function(e){ mostrarLogin(e.message); });
+    return;
+  }
+  concluirLoginSelecionado(s);
+}
+
+function concluirLoginSelecionado(s){
   SESS = s; ssSet(s);
   document.getElementById('login-bg').style.display = 'none';
   mostrarUsuario();
@@ -346,7 +355,7 @@ function concluirLogin(s){
 }
 
 function sair(){
-  if (SESS) fetch('api/logout', { method:'POST', headers:{ 'X-Session': SESS.sessao } }).catch(function(){});
+  if (SESS) fetch('api/logout', { method:'POST', headers:{ 'Content-Type':'application/json' }, body:'{}' }).catch(function(){});
   mostrarLogin('');
 }
 
@@ -408,7 +417,7 @@ function atualizarStockfy(){
 // inicialização: valida a sessão salva na aba ou pede login
 (function init(){
   if (!SESS) { mostrarLogin(''); return; }
-  api('api/sessao').then(function(){ mostrarUsuario(); return carregarCadastro(); }).then(function(){ atualizarStockfy(); }).catch(function(){});
+  api('api/sessao').then(function(j){ SESS.depositanteId=j.depositanteId; mostrarUsuario(); return carregarCadastro(); }).then(function(){ atualizarStockfy(); }).catch(function(){ mostrarLogin('Sessão expirada. Entre novamente.'); });
 })();
 
 // ── Upload estoque ──────────────────────────────────────────────────
@@ -455,7 +464,14 @@ document.getElementById('prod-input').onchange = function(){
         linhas.push({ codigo: String(col(r,['SKU','Código','Codigo'])).trim(), subcategoria: String(col(r,['Subcategoria'])), nome: String(col(r,['Item','Produto','Nome'])) });
       });
     });
-    api('api/importar', {method:'POST', body: JSON.stringify(linhas)})
+    if (linhas.length > 50000) { toast('A planilha excede o limite de 50.000 linhas.'); input.value=''; return; }
+    var total={consumiveis:0,atualizados:0};
+    function enviarLote(i){
+      if(i>=linhas.length) return Promise.resolve(total);
+      return api('api/importar', {method:'POST', body: JSON.stringify(linhas.slice(i,i+1000))})
+        .then(function(j){ total.consumiveis+=j.consumiveis; total.atualizados+=j.atualizados; return enviarLote(i+1000); });
+    }
+    enviarLote(0)
       .then(function(j){ toast(j.consumiveis+' suplementos lidos, '+j.atualizados+' gravados (edições manuais preservadas)'); return carregarCadastro(); })
       .then(reprocess)
       .catch(function(err){ toast('Erro na importação: '+err.message); })
@@ -795,9 +811,14 @@ function exportRows(t){
   });
   return [hdr].concat(rows);
 }
+function csvSeguro(v){
+  var s = v == null ? '' : String(v);
+  return /^[\t\r\n\s\uFEFF]*[=+\-@\uFF1D\uFF0B\uFF0D\uFF20]/.test(s) ? "'"+s : s;
+}
 function exportCSV(t) {
   var aoa = exportRows(t);
-  var csv = '﻿' + aoa.map(function(row){ return row.map(function(v){ return '"'+String(v).replace(/"/g,'""')+'"'; }).join(';'); }).join('\n');
+  var csv = '\uFEFF' + aoa.map(function(row){ return row.map(function(v){ return '"'+csvSeguro(v).replace(/"/g,'""')+'"'; }).join(';'); }).join('\n');
+
   var a = document.createElement('a');
   a.href = 'data:text/csv;charset=utf-8,' + encodeURIComponent(csv);
   a.download = 'estoque_'+PANELS[t].name+'_'+new Date().toISOString().slice(0,10)+'.csv';
