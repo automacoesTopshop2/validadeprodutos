@@ -483,10 +483,12 @@ app.get('/api/stockfy/estoque', exigirSessao, rateLimit({ limit: 20, windowMs: 1
       for (const e of lote) {
         if (!(Number(e.quantidade) > 0)) continue;
         linhas.push({
-          'EndereÃ§o': e.endereco || '', 'CÃ³digo': e.codigoExterno || '', 'Produto': e.produto || '',
+          // Use chaves sem acentos para evitar que uma conversão de encoding oculte
+          // o endereço e o SKU raiz (codigoExterno) no navegador.
+          'Endereco': e.endereco || '', 'Codigo': e.codigoExterno || '', 'Produto': e.produto || '',
           'Lote': e.variacao || '', 'Quantidade': Number(e.quantidade) || 0,
           'Validade': e.vencimento ? String(e.vencimento).slice(0, 10) : '',
-          'Tipo endereÃ§o': e.tipoEndereco || '', 'LPN': e.lpn || '',
+          'Tipo endereco': e.tipoEndereco || '', 'LPN': e.lpn || '',
         });
       }
       if (linhas.length > 50000) return res.status(413).json({ erro: 'Estoque excede o limite de 50.000 posiÃ§Ãµes por consulta.' });

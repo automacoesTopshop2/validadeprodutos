@@ -632,6 +632,35 @@ function aplicarRegra(r) {
   }
 }
 
+// A validade curta é operacionalmente analisada por SKU raiz + lote.
+// Endereços do mesmo lote são somados aqui; as demais abas continuam com
+// uma linha por posição de estoque, especialmente "Vencidos", onde o
+// endereço é necessário para a retirada física.
+function agruparValidadeCurta(rows) {
+  var grupos = {};
+  rows.forEach(function(r) {
+    var chave = r._codigo + '\u0000' + r._lote;
+    var g = grupos[chave];
+    if (!g) {
+      g = grupos[chave] = Object.assign({}, r, { _qtyN: 0, _enderecos: [] });
+    }
+    g._qtyN += r._qtyN || 0;
+    if (r._endereco && g._enderecos.indexOf(r._endereco) < 0) g._enderecos.push(r._endereco);
+    // Se houver inconsistência de validade dentro do mesmo lote, mostra a
+    // data mais próxima, que é a escolha conservadora para o alerta.
+    if (r._valDate < g._valDate) Object.assign(g, {
+      _valDate:r._valDate, _diasRest:r._diasRest, _limite:r._limite,
+      _folga:r._folga, _curta:r._curta
+    });
+  });
+  return Object.keys(grupos).map(function(k) {
+    var g = grupos[k];
+    g._endereco = g._enderecos.join(' / ');
+    delete g._enderecos;
+    return g;
+  });
+}
+
 var ENDERECOS_IGNORADOS = ['transito'];   // comparação sem acento e sem maiúsculas
 function enderecoIgnorado(e){
   var n = String(e || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim().toLowerCase();
@@ -675,7 +704,7 @@ function reprocess() {
   var venc = comData.filter(function(r){ return r._diasRest <= 0; })
     .sort(function(a,b){ return a._valDate - b._valDate; });
 
-  var curta = comData.filter(function(r){ return r._curta; })
+  var curta = agruparValidadeCurta(comData.filter(function(r){ return r._curta; }))
     .sort(function(a,b){
       var fa = a._folga !== null ? a._folga : a._diasRest - REGRA_FIXA + CFG.antec;
       var fb = b._folga !== null ? b._folga : b._diasRest - REGRA_FIXA + CFG.antec;
