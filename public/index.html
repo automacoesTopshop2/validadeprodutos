@@ -88,6 +88,7 @@ td input{width:64px;background:var(--bg);border:1px solid var(--border2);border-
 .tag{display:inline-block;padding:1px 7px;border-radius:3px;font-size:10px;font-weight:500}
 .empty{text-align:center;padding:2.5rem;color:var(--muted);font-family:'IBM Plex Mono',monospace;font-size:12px}
 .pagination{display:flex;align-items:center;justify-content:space-between;margin-top:1rem;font-size:11px;font-family:'IBM Plex Mono',monospace;color:var(--muted2)}
+.pagination-info{display:flex;align-items:center;gap:14px;flex-wrap:wrap}.page-size{display:flex;align-items:center;gap:6px}.page-size select{background:var(--bg2);border:1px solid var(--border2);border-radius:4px;padding:4px 7px;color:var(--text);font:inherit}
 .page-btns{display:flex;gap:4px;flex-wrap:wrap}
 .pb{background:transparent;border:1px solid var(--border);color:var(--muted2);padding:4px 10px;border-radius:3px;cursor:pointer;font-family:'IBM Plex Mono',monospace;font-size:11px;transition:border-color .15s,color .15s}
 .pb:hover:not(:disabled){border-color:var(--border2);color:var(--text)}
@@ -241,7 +242,7 @@ td input{width:64px;background:var(--bg);border:1px solid var(--border2);border-
 
 <script>
 // ── Configuração ────────────────────────────────────────────────────
-var PS = 50;
+var PS = [50,50,50,50], PS_LOADED = [false,false,false,false];
 var JANELA_PENDENTES = 180;   // pendentes só aparecem quando a validade está a até 180 dias
 var REGRA_FIXA = 90;          // itens sem cadastro de consumo
 var DOSE_PADRAO = 1;
@@ -287,7 +288,7 @@ var ACTIVE_TAB = 0;
       +'<button class="btn sm" onclick="clearAllFilters('+t+')">Limpar filtros</button><button class="btn sm" onclick="openColumns('+t+',this)">Colunas</button><span class="filter-count" id="fc'+t+'"></span></div>'
       +'<div class="search-bar"><input id="search'+t+'" type="text" placeholder="Filtrar por código, produto, endereço ou lote..." oninput="filterTable('+t+',this.value)"></div>'
       +'<div class="table-wrap"><table><thead><tr id="th'+t+'"></tr></thead><tbody id="tb'+t+'"></tbody></table></div>'
-      +'<div class="pagination"><span id="pi'+t+'">—</span><div class="page-btns" id="pg'+t+'"></div></div></div>';
+      +'<div class="pagination"><div class="pagination-info"><span id="pi'+t+'">—</span><label class="page-size">Itens por página <select id="ps'+t+'" onchange="setPageSize('+t+',this.value)"><option>25</option><option selected>50</option><option>100</option><option>250</option><option>500</option></select></label></div><div class="page-btns" id="pg'+t+'"></div></div></div>';
   }).join('');
   document.getElementById('panels').innerHTML = html;
   for (var t=0;t<PANELS.length;t++) renderHeader(t);
@@ -747,8 +748,9 @@ function reprocess() {
 
   DS = [venc, curta, pend, susp];
   for (var t=0; t<4; t++) {
+    loadPageSize(t);
     applyFilter(t);
-    if (PG[t] > Math.max(1, Math.ceil(FS[t].length / PS))) PG[t] = 1;
+    if (PG[t] > Math.max(1, Math.ceil(FS[t].length / PS[t]))) PG[t] = 1;
     document.getElementById('s'+t).textContent = DS[t].length;
     document.getElementById('b'+t).textContent = DS[t].length;
   }
@@ -861,10 +863,11 @@ function rowHtml(t,r){ return '<tr>'+visibleCols(t).map(function(x){return cellH
 
 
 function render(t) {
-  var data  = FS[t], pg = PG[t], start = (pg-1) * PS;
+  var data  = FS[t], pg = PG[t], start = (pg-1) * PS[t];
   var tbody = document.getElementById('tb'+t);
   var ncols = visibleCols(t).length;
   renderHeader(t); updateTools(t);
+  document.getElementById('ps'+t).value=String(PS[t]);
 
   if (!data.length) {
     tbody.innerHTML = '<tr><td colspan="'+ncols+'" class="empty">Nenhum item encontrado</td></tr>';
@@ -872,10 +875,10 @@ function render(t) {
     document.getElementById('pg'+t).innerHTML = '';
     return;
   }
-  tbody.innerHTML = data.slice(start, start + PS).map(function(r){ return rowHtml(t, r); }).join('');
+  tbody.innerHTML = data.slice(start, start + PS[t]).map(function(r){ return rowHtml(t, r); }).join('');
 
-  var total = data.length, tp = Math.ceil(total / PS);
-  document.getElementById('pi'+t).textContent = (start+1)+'–'+Math.min(start+PS, total)+' de '+total.toLocaleString('pt-BR')+' itens';
+  var total = data.length, tp = Math.ceil(total / PS[t]);
+  document.getElementById('pi'+t).textContent = (start+1)+'–'+Math.min(start+PS[t], total)+' de '+total.toLocaleString('pt-BR')+' itens';
   var html = '<button class="pb" onclick="gp('+t+','+(pg-1)+')" '+(pg<=1?'disabled':'')+'>←</button>';
   for (var i=1; i<=tp; i++) {
     if (tp<=7 || i<=2 || i>=tp-1 || Math.abs(i-pg)<=1) html += '<button class="pb'+(i===pg?' cur':'')+'" onclick="gp('+t+','+i+')">'+i+'</button>';
@@ -885,7 +888,11 @@ function render(t) {
   document.getElementById('pg'+t).innerHTML = html;
 }
 
-function gp(t, p) { var tp = Math.ceil(FS[t].length / PS); if (p < 1 || p > tp) return; PG[t] = p; render(t); }
+function gp(t, p) { var tp = Math.ceil(FS[t].length / PS[t]); if (p < 1 || p > tp) return; PG[t] = p; render(t); }
+function pageSizeKey(t){return 'validade-page-size-v1:'+(SESS?SESS.usuario:'anon')+':'+(SESS&&SESS.depositanteId!=null?SESS.depositanteId:'sem-depositante')+':'+t;}
+function validPageSize(v){v=Number(v);return [25,50,100,250,500].indexOf(v)>=0?v:50;}
+function loadPageSize(t){if(PS_LOADED[t])return;PS_LOADED[t]=true;PS[t]=validPageSize(lsGet(pageSizeKey(t),'50'));}
+function setPageSize(t,v){PS[t]=validPageSize(v);PS_LOADED[t]=true;lsSet(pageSizeKey(t),String(PS[t]));PG[t]=1;render(t);}
 
 function switchTab(t) {
   ACTIVE_TAB=t; closePopups();
@@ -967,13 +974,13 @@ function viewsKey(){return 'validade-views-v1:'+(SESS?SESS.usuario:'anon')+':'+(
 function allViews(){try{return JSON.parse(lsGet(viewsKey(),'[]'))||[];}catch(e){return [];}}
 function putViews(v){lsSet(viewsKey(),JSON.stringify(v));}
 function tabViews(t){return allViews().filter(function(v){return v.tab===t;}).sort(function(a,b){return a.nome.localeCompare(b.nome,'pt-BR');});}
-function captureState(t){return {q:QS[t],filters:CF[t],sort:SS[t],cols:{off:COLS[t].off,order:COLS[t].order}};}
+function captureState(t){return {q:QS[t],filters:CF[t],sort:SS[t],limit:PS[t],cols:{off:COLS[t].off,order:COLS[t].order}};}
 function updateTools(t){
   var sel=document.getElementById('view'+t);if(!sel)return;var views=tabViews(t),cur=CURRENT_VIEW[t]||'';
   sel.innerHTML='<option value="">Configuração atual (não salva)</option>'+views.map(function(v){var mod=v.id===cur&&JSON.stringify(v.estado)!==JSON.stringify(captureState(t));return '<option value="'+esc(v.id)+'">'+esc(v.nome+(mod?' (modificada)':''))+'</option>';}).join('');sel.value=cur;
   document.getElementById('delview'+t).disabled=!cur;var n=Object.keys(CF[t]).length+(QS[t]?1:0);document.getElementById('fc'+t).textContent=n?(n+' filtro'+(n===1?'':'s')+' aplicado'+(n===1?'':'s')):'';
 }
-function applySavedView(t,id){CURRENT_VIEW[t]=id||null;if(!id){updateTools(t);return;}var v=tabViews(t).filter(function(x){return x.id===id;})[0];if(!v)return;var s=v.estado||{};QS[t]=s.q||'';CF[t]=s.filters||{};SS[t]=s.sort||{c:null,a:true};COLS[t]=s.cols||{off:[],order:PANELS[t].cols.map(function(c,i){return colKey(c,i);})};document.getElementById('search'+t).value=QS[t];applyFilter(t);PG[t]=1;render(t);}
+function applySavedView(t,id){CURRENT_VIEW[t]=id||null;if(!id){updateTools(t);return;}var v=tabViews(t).filter(function(x){return x.id===id;})[0];if(!v)return;var s=v.estado||{};QS[t]=s.q||'';CF[t]=s.filters||{};SS[t]=s.sort||{c:null,a:true};PS[t]=validPageSize(s.limit||PS[t]);lsSet(pageSizeKey(t),String(PS[t]));COLS[t]=s.cols||{off:[],order:PANELS[t].cols.map(function(c,i){return colKey(c,i);})};document.getElementById('search'+t).value=QS[t];applyFilter(t);PG[t]=1;render(t);}
 function saveView(t){
   var nome=prompt('Nome da visualização:');if(nome==null)return;nome=nome.trim().replace(/\s+/g,' ');if(!nome)return toast('Informe um nome.');if(nome.length>80)return toast('Use um nome com até 80 caracteres.');
   var views=allViews(),same=views.filter(function(v){return v.tab===t&&v.nome.toLowerCase()===nome.toLowerCase();})[0];if(same&&!confirm('Substituir a visualização "'+same.nome+'"?'))return;

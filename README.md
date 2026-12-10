@@ -49,6 +49,8 @@ Cada coluna das quatro abas possui um funil com os valores encontrados no estoqu
 
 O botão **Colunas** permite esconder e reordenar colunas. **Salvar como…** guarda a busca, os filtros, a ordenação e as colunas da aba atual. Essas visualizações são particulares e ficam no `localStorage`, separadas por usuário e depositante; portanto, permanecem somente naquele navegador e computador.
 
+A paginação permite escolher 25, 50, 100, 250 ou 500 itens por página. A preferência fica guardada por usuário, depositante e aba, e também faz parte das visualizações salvas.
+
 ## API
 
 As rotas protegidas usam o cookie `HttpOnly` criado no login.
