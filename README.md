@@ -43,6 +43,12 @@ Variável opcional: `STOCKFY_API_URL` (padrão `https://api.stockfylog.com`).
 
 No site, use **Atualizar lista de produtos** e envie uma planilha `Produtos_analise.xlsx` (colunas SKU, Subcategoria, Item). A interface envia em lotes de até 1.000 registros; o limite por arquivo é 50.000 linhas.
 
+## Filtros e visualizações
+
+Cada coluna das quatro abas possui um funil com os valores encontrados no estoque. Filtros de colunas diferentes são combinados, e a busca geral continua funcionando junto deles. A paginação e as exportações CSV/XLSX usam o resultado filtrado inteiro.
+
+O botão **Colunas** permite esconder e reordenar colunas. **Salvar como…** guarda a busca, os filtros, a ordenação e as colunas da aba atual. Essas visualizações são particulares e ficam no `localStorage`, separadas por usuário e depositante; portanto, permanecem somente naquele navegador e computador.
+
 ## API
 
 As rotas protegidas usam o cookie `HttpOnly` criado no login.
